@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
+import hmac as _hmac
 import json
+import math
 import time
 from dataclasses import dataclass
 
@@ -16,6 +19,12 @@ WEAK_SECRETS = {
     "supersecret",
     "jwtsecret",
     "123456",
+}
+
+_HMAC_ALGS = {
+    "HS256": (hashlib.sha256, "weak_hs256_secret"),
+    "HS384": (hashlib.sha384, "weak_hs384_secret"),
+    "HS512": (hashlib.sha512, "weak_hs512_secret"),
 }
 
 
@@ -49,33 +58,52 @@ def decode_unverified(token):
         raise ValueError("JWT must have three segments")
     header = json.loads(b64url_decode(parts[0]))
     payload = json.loads(b64url_decode(parts[1]))
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        raise ValueError("JWT header and payload must be JSON objects")
     return header, payload, bool(parts[2])
 
 
 def audit_token(token, weak_secrets=None, now=None):
     now = time.time() if now is None else float(now)
-    header, payload, has_sig = decode_unverified(token)
+    raw = str(token).strip()
+    header, payload, has_sig = decode_unverified(raw)
+    parts = raw.split(".")
     findings = []
-    alg = str(header.get("alg", "")).upper()
-    if alg == "NONE":
+    alg = str(header.get("alg", "")).strip().upper()
+    if not alg:
+        findings.append("missing_alg")
+    elif alg == "NONE":
         findings.append("alg_none_accepted")
-    if alg == "HS256":
+    if alg in _HMAC_ALGS and has_sig:
+        digestmod, finding_name = _HMAC_ALGS[alg]
         candidates = set(weak_secrets or WEAK_SECRETS) | WEAK_SECRETS
-        signing_input = ".".join(str(token).split(".")[:2]).encode()
-        signature = b64url_decode(str(token).split(".")[2]) if has_sig else b""
-        import hmac as _hmac
-
+        signing_input = f"{parts[0]}.{parts[1]}".encode()
+        try:
+            signature = b64url_decode(parts[2])
+        except (binascii.Error, ValueError):
+            signature = b""
         for candidate in candidates:
-            expected = _hmac.new(candidate.encode(), signing_input, hashlib.sha256).digest()
+            expected = _hmac.new(candidate.encode(), signing_input, digestmod).digest()
             if _hmac.compare_digest(expected, signature):
-                findings.append("weak_hs256_secret")
+                findings.append(finding_name)
                 break
     if not has_sig and alg != "NONE":
         findings.append("missing_signature")
     if "exp" not in payload:
         findings.append("missing_exp")
-    elif float(payload["exp"]) <= now:
-        findings.append("expired_token")
+    else:
+        exp_raw = payload["exp"]
+        if isinstance(exp_raw, bool):
+            findings.append("invalid_exp")
+        else:
+            try:
+                exp_val = float(exp_raw)
+                if not math.isfinite(exp_val):
+                    findings.append("invalid_exp")
+                elif exp_val <= now:
+                    findings.append("expired_token")
+            except (TypeError, ValueError):
+                findings.append("invalid_exp")
     if "iss" not in payload:
         findings.append("missing_iss")
     if "aud" not in payload:
@@ -100,7 +128,5 @@ def make_token(header, payload, secret=None):
     signing = f"{enc(header)}.{enc(payload)}"
     if secret is None:
         return signing + "."
-    import hmac as _hmac
-
     sig = _hmac.new(secret.encode(), signing.encode(), hashlib.sha256).digest()
     return signing + "." + base64.urlsafe_b64encode(sig).decode().rstrip("=")
